@@ -566,6 +566,54 @@ function reciprocalLabelVerticalGap(reciprocalEdges: Set<DiagramEdge>): number {
   return gap;
 }
 
+// The renderer rounds the pill's top-left corner, so use the same bounds
+// here rather than treating its center as a point.
+function edgeLabelBounds(label: LayoutEdge): Bounds {
+  const halfWidth = edgeLabelHalfWidth(label.edge);
+  const minX = Math.round(label.labelX - halfWidth);
+  const minY = Math.round(label.labelY - LABEL_HEIGHT / 2);
+  return { minX, minY, maxX: minX + halfWidth * 2, maxY: minY + LABEL_HEIGHT };
+}
+
+function labelCollides(box: Bounds, obstacles: Bounds[]): boolean {
+  return obstacles.some((other) =>
+    box.minX < other.maxX + LABEL_GAP && other.minX < box.maxX + LABEL_GAP &&
+    box.minY < other.maxY + LABEL_GAP && other.minY < box.maxY + LABEL_GAP
+  );
+}
+
+function nearestClearLabelShift(box: Bounds, obstacles: Bounds[]): Point {
+  if (!labelCollides(box, obstacles)) return [0, 0];
+
+  // Try the nearest free location on either axis. A legal translation
+  // starts immediately outside an obstacle, so its boundary is enough
+  // to find it without an arbitrary search distance or moving the cards.
+  // Moving beyond the outermost obstacle always fits.
+  let best: Point = [Math.max(...obstacles.map((other) => other.maxX)) + LABEL_GAP - box.minX, 0];
+  let distance = Math.abs(best[0]);
+  for (const other of obstacles) {
+    const shifts: Point[] = [
+      [other.minX - LABEL_GAP - box.maxX, 0],
+      [other.maxX + LABEL_GAP - box.minX, 0],
+      [0, other.minY - LABEL_GAP - box.maxY],
+      [0, other.maxY + LABEL_GAP - box.minY],
+    ];
+    for (const [dx, dy] of shifts) {
+      const candidate = Math.abs(dx) + Math.abs(dy);
+      if (candidate >= distance) continue;
+      const moved = {
+        minX: box.minX + dx, minY: box.minY + dy,
+        maxX: box.maxX + dx, maxY: box.maxY + dy,
+      };
+      if (!labelCollides(moved, obstacles)) {
+        best = [dx, dy];
+        distance = candidate;
+      }
+    }
+  }
+  return best;
+}
+
 function staggerParallelReciprocalLabels(
   edges: LayoutEdge[], nodes: Map<string, LayoutNode>, reciprocalEdges: Set<DiagramEdge>
 ): void {
@@ -626,6 +674,44 @@ function staggerParallelReciprocalLabels(
       const shift = Math.min(meanShift, positions[0] - minFirst);
       for (let i = 0; i < lane.length; i++) {
         lane[i][axis] = Math.round(sign * (positions[i] - shift));
+      }
+    }
+  }
+
+  // The directional stagger works for pairs on a common row/column but
+  // can push a diagonal pair's pills onto either card (or a neighboring
+  // one). Check both directions after staggering, including a lone
+  // reverse label. Keep every already-clear position wherever possible.
+  const cards = [...nodes.values()].map(({ x, y, width, height }) =>
+    ({ minX: x, minY: y, maxX: x + width, maxY: y + height }));
+  const handled = new Set<LayoutEdge>();
+  for (const [from, targets] of lanes) {
+    for (const [to, lane] of targets) {
+      if (lane.length < 2 || handled.has(lane[0])) continue;
+      const src = nodes.get(from)!;
+      const dst = nodes.get(to)!;
+      if (src.x + src.width / 2 === dst.x + dst.width / 2 ||
+          src.y + src.height / 2 === dst.y + dst.height / 2) continue;
+      const pair = [...lane, ...(lanes.get(to)?.get(from) ?? [])];
+      const occupied = [...cards];
+      const pending: LayoutEdge[] = [];
+      for (const item of pair) {
+        handled.add(item);
+        const box = edgeLabelBounds(item);
+        if (labelCollides(box, occupied)) pending.push(item);
+        else occupied.push(box);
+      }
+      // Resolve the smallest displacements first, so a pill needing a
+      // large move does not crowd a neighbor already close to its path.
+      const ordered = pending.map((item) => {
+        const [dx, dy] = nearestClearLabelShift(edgeLabelBounds(item), occupied);
+        return { item, distance: Math.abs(dx) + Math.abs(dy) };
+      }).sort((a, b) => a.distance - b.distance);
+      for (const { item } of ordered) {
+        const [dx, dy] = nearestClearLabelShift(edgeLabelBounds(item), occupied);
+        item.labelX += dx;
+        item.labelY += dy;
+        occupied.push(edgeLabelBounds(item));
       }
     }
   }
